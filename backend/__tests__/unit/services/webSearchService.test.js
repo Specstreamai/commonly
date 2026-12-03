@@ -1,7 +1,7 @@
 /**
  * TASK-267a: one search function, provider chosen by SEARCH_PROVIDER.
  */
-jest.mock('axios', () => ({ __esModule: true, default: { post: jest.fn() } }));
+jest.mock('axios', () => ({ __esModule: true, default: { post: jest.fn(), get: jest.fn() } }));
 const axios = require('axios').default;
 const { searchWeb, isSearchConfigured, searchProvider } = require('../../../services/webSearchService');
 
@@ -107,6 +107,73 @@ describe('webSearchService', () => {
     const [url, , options] = axios.post.mock.calls[0];
     expect(url).toBe('https://api.keenable.ai/v1/search');
     expect(options.headers).toEqual({ 'X-Keenable-Title': 'Commonly', 'X-API-Key': 'search_test_key' });
+  });
+
+  test('SEARCH_PROVIDER=specstream reads the sources inside data, with the key as a bearer token', async () => {
+    process.env.SEARCH_PROVIDER = 'specstream';
+    axios.get.mockResolvedValue({
+      data: {
+        data: {
+          sources: [
+            {
+              title: 'S', url: 'https://example.com/s', snippet: 'snippet', published: '2026-11-01', highlights: ['h'],
+            },
+            { title: 'No URL', snippet: 'dropped' },
+            { title: 'H', url: 'https://example.com/h', highlights: ['one', 'two'] },
+            { title: 'Long', url: 'https://example.com/l', snippet: 'z'.repeat(5000), published: null },
+          ],
+        },
+      },
+    });
+
+    const outcome = await searchWeb('q');
+
+    const [url, options] = axios.get.mock.calls[0];
+    expect(url).toBe('https://api.specstream.ai/v1/web-search');
+    expect(options.params).toEqual({ q: 'q', num: 5, speed: 'fast' });
+    expect(options.headers).toEqual({ Authorization: 'Bearer search_test_key' });
+    expect(options.timeout).toBeGreaterThan(0);
+    expect(axios.post).not.toHaveBeenCalled();
+    expect(outcome.provider).toBe('specstream');
+    expect(outcome.results.map((r) => r.url))
+      .toEqual(['https://example.com/s', 'https://example.com/h', 'https://example.com/l']);
+    expect(outcome.results[0]).toEqual({
+      title: 'S', url: 'https://example.com/s', text: 'snippet', published: '2026-11-01',
+    });
+    expect(outcome.results[1].text).toBe('one two');
+    expect(outcome.results[1].published).toBeUndefined();
+    expect(outcome.results[2].text.length).toBeLessThanOrEqual(1501);
+    expect(outcome.results[2].published).toBeUndefined();
+  });
+
+  test('SEARCH_PROVIDER=specstream finds nothing in a top-level sources list', async () => {
+    process.env.SEARCH_PROVIDER = 'specstream';
+    axios.get.mockResolvedValue({ data: { sources: [{ title: 'T', url: 'https://example.com/t', snippet: 's' }] } });
+
+    expect((await searchWeb('q')).results).toEqual([]);
+  });
+
+  test('SEARCH_PROVIDER=specstream needs a key', async () => {
+    process.env.SEARCH_PROVIDER = 'specstream';
+    delete process.env.SEARCH_API_KEY;
+    expect(isSearchConfigured()).toBe(false);
+    await expect(searchWeb('q')).rejects.toThrow(/not configured/);
+    expect(axios.get).not.toHaveBeenCalled();
+  });
+
+  test('SEARCH_PROVIDER=specstream names a refused key, no credit, or a busy service in its own words', async () => {
+    process.env.SEARCH_PROVIDER = 'specstream';
+    const failure = (status) => Object.assign(new Error(`Request failed with status code ${status}`), {
+      response: { status, data: { error: { code: 'x', message: 'provider text' } } },
+    });
+    axios.get.mockRejectedValueOnce(failure(401));
+    await expect(searchWeb('q')).rejects.toThrow('web search failed: the search key was refused');
+    axios.get.mockRejectedValueOnce(failure(402));
+    await expect(searchWeb('q')).rejects.toThrow('web search failed: the search account is out of credit');
+    axios.get.mockRejectedValueOnce(failure(429));
+    await expect(searchWeb('q')).rejects.toThrow(/busy/);
+    axios.get.mockRejectedValueOnce(failure(500));
+    await expect(searchWeb('q')).rejects.toThrow('Request failed with status code 500');
   });
 
   test('an empty query is refused without a request', async () => {

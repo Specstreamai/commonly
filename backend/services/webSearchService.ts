@@ -1,8 +1,8 @@
 /**
  * Web search for native turns (TASK-267a).
  *
- * One function, three providers. `SEARCH_PROVIDER` picks `exa` (the default),
- * `tavily`, or `keenable` (which works without SEARCH_API_KEY; a key, if set,
+ * One function, four providers. `SEARCH_PROVIDER` picks `exa` (the default),
+ * `tavily`, `specstream`, or `keenable` (which works without SEARCH_API_KEY; a key, if set,
  * selects its keyed endpoint), so the provider is a configuration choice, not a dependency
  * (2026-10-15). Exa was chosen on the numbers: a no-card free tier,
  * the cheapest per search after it, and page text an agent can cite.
@@ -94,7 +94,39 @@ const keenable: Adapter = async (query, apiKey) => {
   }));
 };
 
-const ADAPTERS: Record<string, Adapter> = { exa, tavily, keenable };
+// SpecStream answers inside a `data` envelope and names a failure in `error`.
+// The failure text is the provider's, so it is not passed on: the status picks
+// one of our own messages instead.
+const SPECSTREAM_FAILURES: Record<number, string> = {
+  401: 'the search key was refused',
+  402: 'the search account is out of credit',
+  429: 'the search provider is busy, try again shortly',
+};
+
+const specstream: Adapter = async (query, apiKey) => {
+  let data: any;
+  try {
+    ({ data } = await axios.get('https://api.specstream.ai/v1/web-search', {
+      params: { q: query, num: RESULT_LIMIT, speed: 'fast' },
+      headers: { Authorization: `Bearer ${apiKey}` },
+      timeout: TIMEOUT_MS,
+    }));
+  } catch (error) {
+    const reason = SPECSTREAM_FAILURES[(error as any)?.response?.status];
+    if (reason) throw new Error(`web search failed: ${reason}`);
+    throw error;
+  }
+  return (Array.isArray(data?.data?.sources) ? data.data.sources : []).map((row: any) => ({
+    title: clip(row?.title, 200),
+    url: httpUrl(row?.url) || '',
+    text: clip(row?.snippet || (Array.isArray(row?.highlights) ? row.highlights.join(' ') : ''), TEXT_LIMIT),
+    ...(row?.published ? { published: clip(row.published, 40) } : {}),
+  }));
+};
+
+const ADAPTERS: Record<string, Adapter> = {
+  exa, tavily, keenable, specstream,
+};
 
 /** Providers that work without SEARCH_API_KEY. */
 const KEYLESS = new Set(['keenable']);
